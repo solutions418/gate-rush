@@ -1,536 +1,457 @@
 package io.github.solutions418.gaterush;
 
 /**
- * The rules, with no Android in them (so tools/Lab.java and the tests can run them).
+ * The rules, in fixed steps of 1/60 s so the same moves always give the same result.
  *
- * <p>World units: the lane is 600 wide, y goes up from the cannon (y = 70) to the top
- * of the lane (y = 1300). Fixed steps of 1/120 s and no randomness: the same touches
- * always give the same result.
- *
- * <p>While you hold, the cannon fires a runner straight up every 1/6 s from where you
- * aim. Runners go straight up through the gates. Past the last gate row (or when a
- * zombie is close) they run at the nearest zombie, or at the base. A runner and a
- * zombie that touch both fall (a brute takes three runners). Zombies march down
- * slowly once you start; the base sends out more until it is knocked down.
+ * <p>Coordinates: x across the road (0 to {@link #W}), y ahead of the squad (the
+ * squad stands at y = 0). The road scrolls toward the squad at {@link #SCROLL}
+ * units a second, bringing gate pairs, zombies and obstacles. The squad only
+ * slides left and right, toward a target x, at most {@link #SLIDE} units a second.
+ * It fires on its own.
  */
-public final class Game {
+final class Game {
 
-    public static final double DT = 1.0 / 120;
-    public static final int FIRE_STEPS = 20;
-    public static final double W = 600, TOP = 1300;
-    public static final double CANNON_Y = 70, SPAWN_Y = 92, LOSE_Y = 112;
-    public static final double AIM_MIN = 20, AIM_MAX = 580;
-    public static final double RUNNER_R = 7, ZOMBIE_R = 10, BRUTE_R = 15;
-    public static final double RUN_SPEED = 320, ZOMBIE_SPEED = 10, BRUTE_SPEED = 8, SPAWNED_SPEED = 24;
-    /** Runners turn toward a zombie closer than this, even among the gates. */
-    public static final double SENSE = 130;
-    public static final double HORDE_Y = 960, HORDE_DX = 23, HORDE_DY = 22;
-    public static final double BASE_X0 = 235, BASE_X1 = 365, BASE_Y0 = 1205, BASE_Y1 = 1285;
-    public static final int MAX_RUNNERS = 5000;
-    /** Front-line columns runners pick targets from. */
-    static final int COLS = 24;
+    static final double DT = 1.0 / 60;
+    static final double W = 600, MID = W / 2;
+    /** Road speed toward the squad, units a second. */
+    static final double SCROLL = 125;
+    /** Fastest the squad slides sideways, units a second. */
+    static final double SLIDE = 650;
+    /** Zombies start walking when they come this close (the top of the screen). */
+    static final double WAKE = 1150;
+    /** Bullets fly this far. */
+    static final double RANGE = 960;
+    static final double BULLET_V = 1300;
+    /** Shots a second from one soldier with a plain gun and no fire-rate gates. */
+    static final double BASE_RATE = 2.0;
+    /** The squad's fire is split into at most this many streams of bullets. */
+    static final int MAX_STREAMS = 24;
+    static final int MAX_SQUAD = 999;
+    static final double MIN_RATE = 0.3, MAX_RATE = 4;
 
-    public enum State { READY, PLAY, WON, LOST }
+    /** Damage per shot for each gun. */
+    static final double[] GUN_DMG = {1, 1.5, 2.2, 3.2};
+    static final int MAX_GUN = GUN_DMG.length - 1;
+    /** Bullets per shot, and damage of each, for each spread level. */
+    static final int[] SPREAD_N = {1, 3, 5};
+    static final double[] SPREAD_DMG = {1, 0.6, 0.45};
+    static final int MAX_SPREAD = 2;
+    /** Sideways speed per spread step, as a share of the bullet speed. */
+    static final double SPREAD_SLOPE = 0.15;
 
-    public enum Lose { NONE, OVERRUN, EMPTY }
+    // zombie kinds (Level.WALKER ...): size, walking speed, how fast they drift toward the squad
+    static final double[] ZR = {15, 12, 27, 72};
+    static final double[] ZSPEED = {28, 80, 18, 16};
+    static final double[] ZSTEER = {45, 60, 25, 18};
+    /** Zombies only drift toward the squad while farther than this. */
+    static final double STEER_NEAR = 60;
 
-    /** Things the screen and the sound want to know about. All optional. */
-    public interface Listener {
-        void shot(double x);
+    enum State { PLAY, WON, LOST }
 
-        void gate(Gate g, double x, int change);
+    enum Lose { NONE, OVERRUN, BOSS }
 
-        void hit(double x, double y, boolean brute, boolean fell);
+    interface Listener {
+        void shot();
 
-        void baseHit(double x, double y);
+        void gate(int pair, int side, boolean good);
+
+        void killed(double x, double y, int kind);
+
+        void bitten(double x, double y, int lost);
+
+        void crashed(int obstacle, int lost);
 
         void ended(boolean won);
     }
 
-    public final Level level;
-    final Gate[] gates;
-    public final double homeY;
-    public State state = State.READY;
-    public Lose lose = Lose.NONE;
-    public Listener listener;
+    final Level level;
+    Listener listener;
 
-    /** Steps since the level was loaded (gates slide from the start); steps since the first shot. */
-    int steps, playSteps;
-    double aim = 300;
-    boolean holding;
-    int fireTimer;
-    public int ammo;
+    State state = State.PLAY;
+    Lose lose = Lose.NONE;
+    private int t;
 
-    double[] rx = new double[256], ry = new double[256];
-    boolean[] rdead = new boolean[256];
-    public int rn;
+    // the squad
+    double x, target;
+    int n;
+    int gun, spread;
+    double rate = 1;
+    private double fireAcc;
+    private int stream;
+    int lost;
 
-    double[] zx, zy, zv;
-    int[] zhp;
-    boolean[] zbig;
-    public int zn;
-    public int baseHp;
-    int spawnTimer, spawnCount;
+    // gates: which side was taken (-1 not yet)
+    final int[] taken;
+    int nextGate;
 
-    /** Bot probing: no zombies, runners past the gates are counted and taken away. */
-    boolean probe;
-    int probeCount;
+    // zombies
+    final double[] zx, zy, hp;
+    /** 0 waiting, 1 walking, 2 dead or gone. */
+    final byte[] zs;
+    int lo, wake;
 
-    // scratch
-    private final int[] front = new int[COLS];
-    private final double[] frontY = new double[COLS];
-    /** The lowest zombie (or the base) on the field. */
-    private double lowest;
-    private static final double CELL = 32;
-    private static final int GX = 22, GY = 50;
-    private final int[] head = new int[GX * GY];
-    private int[] next = new int[0];
+    // obstacles
+    final boolean[] spent;
+    private int oLo;
 
-    public Game(Level level) {
-        this.level = level;
-        gates = new Gate[level.gates.length];
-        double top = 0;
-        for (int i = 0; i < gates.length; i++) {
-            gates[i] = level.gates[i].copy();
-            top = Math.max(top, gates[i].y);
-        }
-        homeY = top + 25;
-        ammo = level.ammo;
-        baseHp = level.baseHp;
-        int n = level.zombies + level.brutes;
-        int cap = n + 400;
-        zx = new double[cap];
-        zy = new double[cap];
-        zv = new double[cap];
-        zhp = new int[cap];
-        zbig = new boolean[cap];
-        placeHorde();
-        for (Gate g : gates) g.off = g.offsetAt(0);
+    // bullets
+    static final int MAX_BULLETS = 900;
+    final double[] bx = new double[MAX_BULLETS], by = new double[MAX_BULLETS];
+    final double[] bvx = new double[MAX_BULLETS], bd = new double[MAX_BULLETS];
+    int bn;
+
+    Game(Level lv) {
+        level = lv;
+        n = lv.startSquad;
+        x = target = MID - 75;
+        taken = new int[lv.gates()];
+        java.util.Arrays.fill(taken, -1);
+        int z = lv.zombies();
+        zx = lv.zx.clone();
+        zy = new double[z];
+        hp = lv.zhp.clone();
+        zs = new byte[z];
+        for (int i = 0; i < z; i++) zy[i] = lv.zz[i];
+        spent = new boolean[lv.obstacles()];
+        clampX();
     }
 
-    private Game(Game o) {
+    /** A copy to try moves on (for the test bot). The copy has no listener. */
+    Game(Game o) {
         level = o.level;
-        gates = new Gate[o.gates.length];
-        for (int i = 0; i < gates.length; i++) gates[i] = o.gates[i].copy();
-        homeY = o.homeY;
         state = o.state;
         lose = o.lose;
-        steps = o.steps;
-        playSteps = o.playSteps;
-        aim = o.aim;
-        holding = o.holding;
-        fireTimer = o.fireTimer;
-        ammo = o.ammo;
-        rx = o.rx.clone();
-        ry = o.ry.clone();
-        rdead = o.rdead.clone();
-        rn = o.rn;
+        t = o.t;
+        x = o.x;
+        target = o.target;
+        n = o.n;
+        gun = o.gun;
+        spread = o.spread;
+        rate = o.rate;
+        fireAcc = o.fireAcc;
+        stream = o.stream;
+        lost = o.lost;
+        taken = o.taken.clone();
+        nextGate = o.nextGate;
         zx = o.zx.clone();
         zy = o.zy.clone();
-        zv = o.zv.clone();
-        zhp = o.zhp.clone();
-        zbig = o.zbig.clone();
-        zn = o.zn;
-        baseHp = o.baseHp;
-        spawnTimer = o.spawnTimer;
-        spawnCount = o.spawnCount;
-        probe = o.probe;
-        probeCount = o.probeCount;
+        hp = o.hp.clone();
+        zs = o.zs.clone();
+        lo = o.lo;
+        wake = o.wake;
+        spent = o.spent.clone();
+        oLo = o.oLo;
+        bn = o.bn;
+        System.arraycopy(o.bx, 0, bx, 0, bn);
+        System.arraycopy(o.by, 0, by, 0, bn);
+        System.arraycopy(o.bvx, 0, bvx, 0, bn);
+        System.arraycopy(o.bd, 0, bd, 0, bn);
     }
 
-    public Game copy() {
-        return new Game(this);
+    // ------------------------------------------------------------ queries
+
+    int steps() {
+        return t;
     }
 
-    /** The horde stands in rows in front of the top of the lane; brutes spread through it. */
-    private void placeHorde() {
-        int n = level.zombies + level.brutes;
-        if (n == 0) return;
-        int cols = Math.max(6, Math.min(24, (int) Math.ceil(Math.sqrt(n * 2.5))));
-        int every = level.brutes == 0 ? 0 : Math.max(1, n / level.brutes);
-        int brutesLeft = level.brutes;
-        for (int k = 0; k < n; k++) {
-            int row = k / cols, col = k % cols;
-            int inRow = Math.min(cols, n - row * cols);
-            double x = 300 + (col - (inRow - 1) / 2.0) * HORDE_DX + (row % 2 == 1 ? 5 : -5);
-            double y = HORDE_Y + row * HORDE_DY;
-            boolean big = brutesLeft > 0 && every > 0 && (k % every == every / 2);
-            if (big) brutesLeft--;
-            addZombie(x, y, big, big ? BRUTE_SPEED : ZOMBIE_SPEED);
-        }
-        // any brutes not yet placed (rounding) turn the last zombies into brutes
-        for (int k = zn - 1; k >= 0 && brutesLeft > 0; k--) {
-            if (!zbig[k]) {
-                zbig[k] = true;
-                zhp[k] = 3;
-                zv[k] = BRUTE_SPEED;
-                brutesLeft--;
-            }
-        }
+    /** How far along the road the squad is. */
+    double progress() {
+        return t * SCROLL * DT;
     }
 
-    private void addZombie(double x, double y, boolean big, double v) {
-        if (zn == zx.length) {
-            int c = zn * 2;
-            zx = java.util.Arrays.copyOf(zx, c);
-            zy = java.util.Arrays.copyOf(zy, c);
-            zv = java.util.Arrays.copyOf(zv, c);
-            zhp = java.util.Arrays.copyOf(zhp, c);
-            zbig = java.util.Arrays.copyOf(zbig, c);
-        }
-        zx[zn] = x;
-        zy[zn] = y;
-        zv[zn] = v;
-        zhp[zn] = big ? 3 : 1;
-        zbig[zn] = big;
-        zn++;
+    boolean over() {
+        return state != State.PLAY;
     }
 
-    private void addRunner(double x, double y) {
-        if (rn >= MAX_RUNNERS) return;
-        if (rn == rx.length) {
-            int c = rn * 2;
-            rx = java.util.Arrays.copyOf(rx, c);
-            ry = java.util.Arrays.copyOf(ry, c);
-            rdead = java.util.Arrays.copyOf(rdead, c);
-        }
-        rx[rn] = x;
-        ry[rn] = y;
-        rdead[rn] = false;
-        rn++;
+    /** Half the squad's width: it grows as the squad grows. */
+    static double halfWidth(int n) {
+        return 16 + 4.2 * Math.sqrt(Math.max(1, Math.min(n, MAX_SQUAD)));
+    }
+
+    /** How far ahead the squad's front row is. */
+    static double front(int n) {
+        return 8 + 2.6 * Math.sqrt(Math.max(1, Math.min(n, MAX_SQUAD)));
+    }
+
+    double halfWidth() {
+        return halfWidth(n);
+    }
+
+    /** Damage a second the squad puts out, all bullets hitting. */
+    double firepower() {
+        return firepower(n, gun, spread, rate);
+    }
+
+    static double firepower(int n, int gun, int spread, double rate) {
+        return n * GUN_DMG[gun] * BASE_RATE * rate * SPREAD_N[spread] * SPREAD_DMG[spread];
+    }
+
+    double gateY(int i) {
+        return level.gz[i] - progress();
+    }
+
+    double obstacleY(int i) {
+        return level.oz[i] - progress();
+    }
+
+    /** Where the obstacle's left edge is now (sliding ones move). */
+    double obstacleX0(int i) {
+        return level.ox0[i] + slide(i);
+    }
+
+    double obstacleX1(int i) {
+        return level.ox1[i] + slide(i);
+    }
+
+    private double slide(int i) {
+        double a = level.oamp[i];
+        if (a == 0) return 0;
+        double ph = t * DT / level.operiod[i] + level.ophase[i];
+        ph -= Math.floor(ph);
+        return a * (Math.abs(ph - 0.5) * 4 - 1);
+    }
+
+    boolean walking(int i) {
+        return zs[i] == 1;
+    }
+
+    /** Hit points still to knock off, all zombies on the road. */
+    double hpLeft() {
+        double s = 0;
+        for (int i = lo; i < hp.length; i++) if (zs[i] <= 1) s += hp[i];
+        return s;
+    }
+
+    /** The boss, if there is one and it is still up: its index, else -1. */
+    int boss() {
+        if (!level.boss) return -1;
+        int i = hp.length - 1;
+        return zs[i] <= 1 ? i : -1;
     }
 
     // ------------------------------------------------------------ input
 
-    /** Aim at x and hold (fire) or not. */
-    public void input(double x, boolean hold) {
-        aim = Math.max(AIM_MIN, Math.min(AIM_MAX, x));
-        holding = hold;
+    /** Where the player wants the squad (it slides there, not faster than SLIDE). */
+    void input(double tx) {
+        target = tx;
     }
 
-    public void release() {
-        holding = false;
+    private void clampX() {
+        double hw = halfWidth();
+        double lo = Math.min(hw, MID), hi = Math.max(W - hw, MID);
+        if (x < lo) x = lo;
+        if (x > hi) x = hi;
     }
 
-    public double aim() {
-        return aim;
-    }
+    // ------------------------------------------------------------ the step
 
-    public boolean holding() {
-        return holding;
-    }
+    void step() {
+        if (state != State.PLAY) return;
+        t++;
+        double p = progress();
 
-    public boolean over() {
-        return state == State.WON || state == State.LOST;
-    }
+        // slide
+        double d = target - x, m = SLIDE * DT;
+        x += Math.max(-m, Math.min(m, d));
+        clampX();
 
-    public double time() {
-        return steps * DT;
-    }
-
-    // ------------------------------------------------------------ step
-
-    public void step() {
-        double t = steps * DT;
-        for (Gate g : gates) g.off = g.offsetAt(t);
-
-        if (fireTimer > 0) fireTimer--;
-        if (holding && ammo > 0 && fireTimer == 0 && !over()) {
-            if (state == State.READY) state = State.PLAY;
-            addRunner(aim, SPAWN_Y);
-            ammo--;
-            fireTimer = FIRE_STEPS;
-            if (listener != null) listener.shot(aim);
-        }
-
-        boolean fight = state == State.PLAY && !probe;
-        if (fight) {
-            marchZombies();
-            buildFront();
-        }
-        moveRunners(fight);
-        if (fight) {
-            collide();
-            compactZombies();
-        }
-        compactRunners();
-        if (state == State.PLAY) {
-            playSteps++;
-            if (!probe) checkEnd();
-        }
-        steps++;
-    }
-
-    private void marchZombies() {
-        for (int i = 0; i < zn; i++) zy[i] -= zv[i] * DT;
-        if (baseHp > 0 && level.spawnSteps > 0) {
-            spawnTimer++;
-            if (spawnTimer >= level.spawnSteps) {
-                spawnTimer = 0;
-                spawnCount++;
-                double x = 300 + ((spawnCount % 3) - 1) * 28;
-                addZombie(x, BASE_Y0 - 14, false, SPAWNED_SPEED);
-            }
-        }
-    }
-
-    /** For each column of the lane, the zombie nearest the cannon. */
-    private void buildFront() {
-        double[] fy = frontY;
-        lowest = baseHp > 0 ? BASE_Y0 : Double.MAX_VALUE;
-        for (int c = 0; c < COLS; c++) {
-            front[c] = -1;
-            fy[c] = Double.MAX_VALUE;
-        }
-        for (int i = 0; i < zn; i++) {
-            int c = (int) (zx[i] / (W / COLS));
-            c = Math.max(0, Math.min(COLS - 1, c));
-            if (zy[i] < fy[c]) {
-                fy[c] = zy[i];
-                front[c] = i;
-            }
-            if (zy[i] < lowest) lowest = zy[i];
-        }
-    }
-
-    private void moveRunners(boolean fight) {
-        int n = rn;
-        double step = RUN_SPEED * DT;
-        for (int i = 0; i < n; i++) {
-            if (rdead[i]) continue;
-            double ox = rx[i], oy = ry[i];
-            double nx = ox, ny = oy + step;
-            // only runners past the gates, or near a zombie, look for something to run at
-            if (fight && (oy > homeY || oy > lowest - SENSE)) {
-                double best = Double.MAX_VALUE, tx = 0, ty = 0;
-                for (int c = 0; c < COLS; c++) {
-                    int z = front[c];
-                    if (z < 0) continue;
-                    double dx = zx[z] - ox, dy = zy[z] - oy;
-                    double d = dx * dx + dy * dy;
-                    if (d < best) {
-                        best = d;
-                        tx = zx[z];
-                        ty = zy[z];
-                    }
-                }
-                if (baseHp > 0) {
-                    double bx = Math.max(BASE_X0, Math.min(BASE_X1, ox));
-                    double dx = bx - ox, dy = BASE_Y0 - oy;
-                    double d = dx * dx + dy * dy;
-                    if (d < best) {
-                        best = d;
-                        tx = bx;
-                        ty = BASE_Y0 + 4;
-                    }
-                }
-                if (best < Double.MAX_VALUE && (oy > homeY || best < SENSE * SENSE)) {
-                    double dx = tx - ox, dy = ty - oy;
-                    double d = Math.sqrt(dx * dx + dy * dy);
-                    if (d > 1e-9) {
-                        double k = Math.min(step, d) / d;
-                        nx = ox + dx * k;
-                        ny = oy + dy * k;
-                    }
-                }
-            }
-            rx[i] = nx;
-            ry[i] = ny;
-            if (ny > oy) crossGates(i, ox, oy, nx, ny);
-            if (rdead[i]) continue;
-            if (probe && ny > homeY) {
-                probeCount++;
-                rdead[i] = true;
-            } else if (ny > TOP + 40) {
-                rdead[i] = true; // ran off the top with nothing left to fight
-            }
-        }
-    }
-
-    private void crossGates(int i, double ox, double oy, double nx, double ny) {
-        for (Gate g : gates) {
-            if (!(oy < g.y && ny >= g.y)) continue;
-            if (!g.active()) continue;
-            double x = ox + (nx - ox) * (g.y - oy) / (ny - oy);
-            double a = g.left(), b = g.right();
-            if (x < a || x > b) continue;
-            switch (g.type) {
-                case Gate.MUL:
-                    for (int k = 1; k < g.value; k++) {
-                        double off = ((k + 1) / 2) * 9.0 * (k % 2 == 1 ? 1 : -1);
-                        double cx = Math.max(a + 5, Math.min(b - 5, x + off));
-                        addRunner(cx, g.y + 0.5 + (k % 3) * 3);
-                    }
-                    event(g, x, g.value - 1);
-                    break;
-                case Gate.ADD:
-                    g.used = true;
-                    for (int k = 0; k < g.value; k++) {
-                        double cx = a + (k + 0.5) * (b - a) / g.value;
-                        addRunner(cx, g.y + 0.5 + (k % 4) * 5);
-                    }
-                    event(g, x, g.value);
-                    break;
-                case Gate.SUB:
-                    g.counter--;
-                    rdead[i] = true;
-                    event(g, x, -1);
-                    return;
-                default: // DIV
-                    int c = g.counter++;
-                    if (c % g.value != 0) {
-                        rdead[i] = true;
-                        event(g, x, -1);
-                        return;
-                    }
-            }
-        }
-    }
-
-    private void event(Gate g, double x, int change) {
-        if (listener != null) listener.gate(g, x, change);
-    }
-
-    private void collide() {
-        // zombies into a grid
-        java.util.Arrays.fill(head, -1);
-        if (next.length < zn) next = new int[zx.length];
-        for (int i = 0; i < zn; i++) {
-            int c = cell(zx[i], zy[i]);
-            next[i] = head[c];
-            head[c] = i;
-        }
-        for (int i = 0; i < rn; i++) {
-            if (rdead[i]) continue;
-            double x = rx[i], y = ry[i];
-            if (baseHp > 0 && x > BASE_X0 - RUNNER_R && x < BASE_X1 + RUNNER_R && y > BASE_Y0 - RUNNER_R) {
-                rdead[i] = true;
-                baseHp--;
-                if (listener != null) listener.baseHit(x, y);
-                continue;
-            }
-            int cx = (int) Math.floor((x + 32) / CELL), cy = (int) Math.floor(y / CELL);
-            search:
-            for (int gy = cy - 1; gy <= cy + 1; gy++) {
-                if (gy < 0 || gy >= GY) continue;
-                for (int gx = cx - 1; gx <= cx + 1; gx++) {
-                    if (gx < 0 || gx >= GX) continue;
-                    for (int z = head[gy * GX + gx]; z >= 0; z = next[z]) {
-                        if (zhp[z] <= 0) continue;
-                        double r = RUNNER_R + (zbig[z] ? BRUTE_R : ZOMBIE_R);
-                        double dx = zx[z] - x, dy = zy[z] - y;
-                        if (dx * dx + dy * dy < r * r) {
-                            rdead[i] = true;
-                            zhp[z]--;
-                            if (listener != null) listener.hit(zx[z], zy[z], zbig[z], zhp[z] == 0);
-                            break search;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private static int cell(double x, double y) {
-        int cx = (int) Math.floor((x + 32) / CELL), cy = (int) Math.floor(y / CELL);
-        cx = Math.max(0, Math.min(GX - 1, cx));
-        cy = Math.max(0, Math.min(GY - 1, cy));
-        return cy * GX + cx;
-    }
-
-    private void compactZombies() {
-        int j = 0;
-        for (int i = 0; i < zn; i++) {
-            if (zhp[i] <= 0) continue;
-            if (j != i) {
-                zx[j] = zx[i];
-                zy[j] = zy[i];
-                zv[j] = zv[i];
-                zhp[j] = zhp[i];
-                zbig[j] = zbig[i];
-            }
-            j++;
-        }
-        zn = j;
-    }
-
-    private void compactRunners() {
-        int j = 0;
-        for (int i = 0; i < rn; i++) {
-            if (rdead[i]) continue;
-            if (j != i) {
-                rx[j] = rx[i];
-                ry[j] = ry[i];
-            }
-            rdead[j] = false;
-            j++;
-        }
-        rn = j;
-    }
-
-    private void checkEnd() {
-        if (zn == 0 && baseHp <= 0) {
-            end(State.WON, Lose.NONE);
-            return;
-        }
-        for (int i = 0; i < zn; i++) {
-            if (zy[i] < LOSE_Y) {
-                end(State.LOST, Lose.OVERRUN);
+        // gates
+        while (nextGate < taken.length && level.gz[nextGate] - p <= 0) {
+            int side = x < MID ? 0 : 1;
+            taken[nextGate] = side;
+            int type = side == 0 ? level.lt[nextGate] : level.rt[nextGate];
+            int val = side == 0 ? level.lv[nextGate] : level.rv[nextGate];
+            apply(type, val);
+            if (listener != null) listener.gate(nextGate, side, Gate.good(type));
+            nextGate++;
+            if (n <= 0) {
+                end(Lose.OVERRUN);
                 return;
             }
         }
-        if (ammo == 0 && rn == 0) end(State.LOST, Lose.EMPTY);
+
+        // obstacles
+        double hw = halfWidth(), fr = front(n);
+        for (int i = oLo; i < spent.length; i++) {
+            double oy = level.oz[i] - p;
+            if (oy > fr) break;
+            if (oy + level.od[i] < -fr) {
+                if (i == oLo) oLo++;
+                continue;
+            }
+            if (spent[i]) continue;
+            double over = Math.min(x + hw, obstacleX1(i)) - Math.max(x - hw, obstacleX0(i));
+            if (over > 0) {
+                spent[i] = true;
+                int k = Math.max(1, (int) Math.ceil(n * Math.min(1, over / (2 * hw)) - 1e-9));
+                k = Math.min(k, n);
+                n -= k;
+                lost += k;
+                if (listener != null) listener.crashed(i, k);
+                if (n <= 0) {
+                    end(Lose.OVERRUN);
+                    return;
+                }
+                hw = halfWidth();
+                fr = front(n);
+            }
+        }
+
+        // zombies wake up as they come on screen
+        int zn = zs.length;
+        while (wake < zn && level.zz[wake] - p < WAKE) {
+            zs[wake] = 1;
+            zy[wake] = level.zz[wake] - p;
+            wake++;
+        }
+        for (int i = lo; i < wake; i++) {
+            if (zs[i] != 1) continue;
+            int k = level.zk[i];
+            double r = ZR[k];
+            zy[i] -= (SCROLL + ZSPEED[k]) * DT;
+            if (zy[i] > fr + STEER_NEAR) {
+                double s = ZSTEER[k] * DT, dx = x - zx[i];
+                zx[i] += Math.max(-s, Math.min(s, dx));
+                if (zx[i] < r) zx[i] = r;
+                if (zx[i] > W - r) zx[i] = W - r;
+            }
+            if (k == Level.BOSS) {
+                if (zy[i] - r * 0.6 <= fr) {
+                    end(Lose.BOSS);
+                    return;
+                }
+                continue;
+            }
+            // a zombie that reaches the squad's line gets someone, wherever it is
+            if (zy[i] - r * 0.5 <= fr) {
+                zs[i] = 2;
+                int b = bite(i);
+                n -= b;
+                lost += b;
+                if (listener != null) listener.bitten(zx[i], zy[i], b);
+                if (n <= 0) {
+                    end(Lose.OVERRUN);
+                    return;
+                }
+                hw = halfWidth();
+                fr = front(n);
+            }
+        }
+        while (lo < wake && zs[lo] >= 2) lo++;
+
+        fire(hw, fr);
+        moveBullets(p);
+
+        if (wake == zn && lo == zn && nextGate == taken.length && p >= level.length - WAKE) {
+            state = State.WON;
+            if (listener != null) listener.ended(true);
+        }
     }
 
-    private void end(State s, Lose l) {
-        state = s;
-        lose = l;
-        holding = false;
-        if (listener != null) listener.ended(s == State.WON);
+    private void end(Lose why) {
+        state = State.LOST;
+        lose = why;
+        if (listener != null) listener.ended(false);
     }
 
-    // ------------------------------------------------------------ for drawing and tests
-
-    public int gateCount() {
-        return gates.length;
+    /** Soldiers a zombie takes if it reaches the squad: as many as the shots it still needed. */
+    int bite(int i) {
+        return Math.min(n, Math.max(1, (int) Math.ceil(hp[i] / GUN_DMG[gun] - 1e-9)));
     }
 
-    public Gate gate(int i) {
-        return gates[i];
+    /** Bullet streams the squad's fire is split into. */
+    static int streams(int n) {
+        return Math.min(n, Math.min(MAX_STREAMS, 6 + (int) Math.sqrt(Math.max(0, n))));
     }
 
-    public double runnerX(int i) {
-        return rx[i];
+    void apply(int type, int val) {
+        switch (type) {
+            case Gate.ADD: n = Math.min(MAX_SQUAD, n + val); break;
+            case Gate.SUB: n = Math.max(0, n - val); break;
+            case Gate.MUL: n = Math.min(MAX_SQUAD, n * val); break;
+            case Gate.FIRE_UP: rate = Math.min(MAX_RATE, rate * (1 + val / 100.0)); break;
+            case Gate.FIRE_DOWN: rate = Math.max(MIN_RATE, rate * (1 - val / 100.0)); break;
+            case Gate.GUN: gun = Math.min(MAX_GUN, gun + 1); break;
+            case Gate.SPREAD: spread = Math.min(MAX_SPREAD, spread + 1); break;
+            default: break;
+        }
+        clampX();
     }
 
-    public double runnerY(int i) {
-        return ry[i];
+    private void fire(double hw, double fr) {
+        int k = streams(n);
+        if (k <= 0) return;
+        fireAcc += BASE_RATE * rate * k * DT;
+        boolean any = false;
+        while (fireAcc >= 1) {
+            fireAcc -= 1;
+            stream++;
+            double f = stream * 0.6180339887498949;
+            f -= Math.floor(f);
+            double sx = x + hw * 0.8 * (2 * f - 1);
+            int sn = SPREAD_N[spread];
+            double dmg = GUN_DMG[gun] * n / k * SPREAD_DMG[spread];
+            for (int j = 0; j < sn && bn < MAX_BULLETS; j++) {
+                int dir = j - sn / 2;
+                bx[bn] = sx;
+                by[bn] = fr;
+                bvx[bn] = dir * SPREAD_SLOPE * BULLET_V;
+                bd[bn] = dmg;
+                bn++;
+            }
+            any = true;
+        }
+        if (any && listener != null) listener.shot();
     }
 
-    public double zombieX(int i) {
-        return zx[i];
-    }
-
-    public double zombieY(int i) {
-        return zy[i];
-    }
-
-    public boolean zombieBig(int i) {
-        return zbig[i];
-    }
-
-    public int zombieHp(int i) {
-        return zhp[i];
-    }
-
-    /** Hits still needed to clear the zombies on the field (not counting the base). */
-    public int zombieHpLeft() {
-        int s = 0;
-        for (int i = 0; i < zn; i++) s += zhp[i];
-        return s;
-    }
-
-    public int steps() {
-        return steps;
+    private void moveBullets(double p) {
+        int out = 0;
+        for (int b = 0; b < bn; b++) {
+            double y0 = by[b], y1 = y0 + BULLET_V * DT;
+            double bxx = bx[b] + bvx[b] * DT;
+            double dmg = bd[b];
+            if (y1 > RANGE || bxx < -10 || bxx > W + 10) continue;
+            // the first obstacle in the way stops it
+            double block = Double.MAX_VALUE;
+            for (int i = oLo; i < spent.length; i++) {
+                double oy = level.oz[i] - p;
+                if (oy > y1) break;
+                if (oy + level.od[i] < y0) continue;
+                if (bxx >= obstacleX0(i) && bxx <= obstacleX1(i)) block = Math.min(block, Math.max(y0, oy));
+            }
+            // zombies, nearest first, until the damage is used up
+            double reach = Math.min(y1, block);
+            while (dmg > 1e-9) {
+                int best = -1;
+                double by0 = Double.MAX_VALUE;
+                for (int i = lo; i < wake; i++) {
+                    if (zs[i] != 1) continue;
+                    double r = ZR[level.zk[i]];
+                    if (Math.abs(zx[i] - bxx) > r + 4) continue;
+                    double zyy = zy[i];
+                    if (zyy + r < y0 - 4 || zyy - r > reach) continue;
+                    if (zyy < by0) {
+                        by0 = zyy;
+                        best = i;
+                    }
+                }
+                if (best < 0) break;
+                double take = Math.min(dmg, hp[best]);
+                hp[best] -= take;
+                dmg -= take;
+                if (hp[best] <= 1e-9) {
+                    hp[best] = 0;
+                    zs[best] = 2;
+                    if (listener != null) listener.killed(zx[best], zy[best], level.zk[best]);
+                }
+            }
+            if (dmg <= 1e-9 || block != Double.MAX_VALUE) continue;
+            bx[out] = bxx;
+            by[out] = y1;
+            bvx[out] = bvx[b];
+            bd[out] = dmg;
+            out++;
+        }
+        bn = out;
     }
 }

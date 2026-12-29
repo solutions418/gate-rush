@@ -1,14 +1,11 @@
 package io.github.solutions418.gaterush;
 
-import java.util.ArrayList;
-import java.util.List;
-
 /**
  * The levels. Each is built from a fixed seed by {@link #build}, so it is the same
- * on every phone. SEEDS and HORDE are set by tools/Lab.java: it picks, for every
- * level, a layout where the gates you pick matter, and sizes the horde so that a
- * bot playing well (and a bot aiming a little off) still wins, while firing
- * straight up the middle loses.
+ * on every phone. SEEDS and TOUGH are set by tools/Lab.java: for every level it
+ * picks a layout where the gates you pick matter, and sets how tough the zombies
+ * are so that a bot picking gates well and dodging (and the same bot moving a
+ * little off and a little late) still wins, while standing still anywhere loses.
  */
 public final class Levels {
 
@@ -17,14 +14,15 @@ public final class Levels {
 
     // LAB-BEGIN (written by tools/Lab.java)
     static final long[] SEEDS = {
-            1, 7, 34, 26, 5, 13, 33, 5, 1, 18, 33, 12, 31, 35, 27, 12, 4, 40,
-            28, 11, 2, 29, 12, 27, 36, 27, 23, 1, 34, 40, 17, 33, 5, 35, 26, 31,
+            2, 1, 7, 1, 1, 2, 1, 1, 2, 2, 1, 1, 2, 1, 1, 1, 1, 2, 
+            1, 1, 2, 1, 1, 1, 2, 1, 1, 1, 4, 1, 7, 1, 2, 1, 2, 3,
     };
-    /** Hits the horde takes (brutes count 3). */
-    static final int[] HORDE = {
-            33, 35, 72, 76, 77, 93, 108, 117, 129, 142, 150, 158,
-            176, 193, 234, 213, 206, 228, 250, 249, 260, 278, 280, 311,
-            321, 321, 333, 351, 332, 348, 374, 361, 386, 412, 414, 432,
+    /** How tough the zombies are: seconds of the squad's fire a wave takes, roughly. */
+    static final double[] TOUGH = {
+            0.3529, 0.2742, 0.1381, 0.2784, 0.2993, 0.3114, 0.2846, 0.2049, 0.2919, 
+            0.3896, 0.3159, 0.1912, 0.3610, 0.2743, 0.2200, 0.2721, 0.1431, 0.3014, 
+            0.2519, 0.2325, 0.1747, 0.3157, 0.2914, 0.1881, 0.2482, 0.2666, 0.4921, 
+            0.2591, 0.2095, 0.1716, 0.3079, 0.3019, 0.3037, 0.2069, 0.2222, 0.2117,
     };
     // LAB-END
 
@@ -33,183 +31,275 @@ public final class Levels {
     }
 
     public static Level get(int n) {
-        return build(n, SEEDS[n - 1], HORDE[n - 1]);
+        return build(n, SEEDS[n - 1], TOUGH[n - 1]);
     }
 
     // ------------------------------------------------------------ layout
 
-    /** Gate rows sit between these heights. */
-    static final double ROW_LO = 300, ROW_HI = 820;
-
-    static int ammo(int n) {
-        return 18 + n / 2;
+    static double length(int n) {
+        return 3000 + 95 * n;
     }
 
-    static boolean hasBase(int n) {
-        return n >= 8 && (n % 4 == 0 || n >= 30);
+    static int pairs(int n) {
+        return 5 + n / 4;
     }
 
-    static double bruteShare(int n) {
-        return n < 10 ? 0 : Math.min(0.35, 0.06 + 0.012 * (n - 10));
+    static boolean bossLevel(int n) {
+        return n % 3 == 0;
     }
 
-    public static Level build(int n, long seed, int horde) {
+    /** Kind weights for hit points: a brute is as tough as six walkers. */
+    static final double[] HP_MUL = {1, 0.5, 6, 1};
+
+    /** What the squad would be like after picking every better gate so far. */
+    static final class Est {
+        int n, gun, spread;
+        double rate = 1;
+
+        Est(int n) {
+            this.n = n;
+        }
+
+        Est copy() {
+            Est e = new Est(n);
+            e.gun = gun;
+            e.spread = spread;
+            e.rate = rate;
+            return e;
+        }
+
+        void apply(int type, int v) {
+            switch (type) {
+                case Gate.ADD: n = Math.min(Game.MAX_SQUAD, n + v); break;
+                case Gate.SUB: n = Math.max(0, n - v); break;
+                case Gate.MUL: n = Math.min(Game.MAX_SQUAD, n * v); break;
+                case Gate.FIRE_UP: rate = Math.min(Game.MAX_RATE, rate * (1 + v / 100.0)); break;
+                case Gate.FIRE_DOWN: rate = Math.max(Game.MIN_RATE, rate * (1 - v / 100.0)); break;
+                case Gate.GUN: gun = Math.min(Game.MAX_GUN, gun + 1); break;
+                default: spread = Math.min(Game.MAX_SPREAD, spread + 1); break;
+            }
+        }
+
+        double fire() {
+            return Game.firepower(Math.max(0, n), gun, spread, rate);
+        }
+
+        double after(int type, int v) {
+            Est e = copy();
+            e.apply(type, v);
+            return e.fire();
+        }
+    }
+
+    public static Level build(int n, long seed, double tough) {
         Rng r = new Rng(seed * 1000003L + n * 7919L);
-        int rows = n <= 2 ? 1 : n <= 5 ? 2 : n <= 11 ? 3 : n <= 21 ? 4 : 5;
-        int[] kinds = new int[rows];
-        int movers = 0;
-        for (int i = 0; i < rows; i++) {
-            kinds[i] = pickKind(r, n);
-            if (kinds[i] == MOVER || kinds[i] == SWEEPER) movers++;
-        }
-        // moving gates from level 5, and at least two from level 20
-        int need = n < 5 ? 0 : n < 20 ? 1 : 2;
-        for (int i = rows - 1; i >= 0 && movers < need; i--) {
-            if (kinds[i] != MOVER && kinds[i] != SWEEPER) {
-                kinds[i] = (n >= 9 && r.next() < 0.4) ? SWEEPER : MOVER;
-                movers++;
-            }
-        }
-        List<Gate> g = new ArrayList<>();
-        for (int i = 0; i < rows; i++) {
-            double y = rows == 1 ? 560 : ROW_LO + (ROW_HI - ROW_LO) * i / (rows - 1);
-            row(g, r, n, y, kinds[i]);
-        }
-        g.sort((a, b) -> Double.compare(a.y, b.y));
+        double length = length(n);
+        int start = 5;
+        Level.Builder b = Level.builder(length, start).number(n);
+        Est e = new Est(start);
 
-        int baseHp = 0, spawn = 0;
-        int hp = horde;
-        if (hasBase(n)) {
-            baseHp = Math.max(15, (int) Math.round(horde * 0.3));
-            spawn = (int) Math.round((2.2 - 0.025 * n) / Game.DT);
-        }
-        int brutes = (int) Math.round(hp * bruteShare(n) / 3);
-        int zombies = hp - 3 * brutes;
-        return new Level(n, g.toArray(new Gate[0]), ammo(n), zombies, brutes, baseHp, spawn);
-    }
+        int pairs = pairs(n);
+        double first = 700, last = length - 900;
+        double gap = (last - first) / (pairs - 1);
+        double[] gz = new double[pairs];
+        int[] goodSide = new int[pairs];
+        double[] fAfter = new double[pairs];
+        int[] nAfter = new int[pairs];
 
-    static final int SPLIT2 = 0, SPLIT3 = 1, MOVER = 2, SWEEPER = 3, PACK = 4;
-
-    private static int pickKind(Rng r, int n) {
-        double u = r.next();
-        if (n < 5) {
-            if (n >= 2 && u < 0.25) return PACK;
-            return u < 0.65 ? SPLIT2 : SPLIT3;
-        }
-        double mover = Math.min(0.4, 0.12 + 0.015 * (n - 5));
-        double sweeper = n >= 9 ? 0.14 : 0;
-        if (u < mover) return MOVER;
-        u -= mover;
-        if (u < sweeper) return SWEEPER;
-        u -= sweeper;
-        if (u < 0.16) return PACK;
-        return u < 0.16 + 0.34 ? SPLIT3 : SPLIT2;
-    }
-
-    private static int addValue(int n) {
-        return 5 * (int) Math.round((10 + 0.8 * n) / 5);
-    }
-
-    private static int subValue(int n) {
-        return Math.max(5, 5 * (int) Math.round((6 + 0.9 * n) / 5));
-    }
-
-    private static Gate good(Rng r, int n, double y, double x0, double x1) {
-        double p3 = Math.min(0.5, 0.25 + 0.01 * n);
-        double u = r.next();
-        if (n >= 3 && u < 0.18) return Gate.fixed(Gate.ADD, addValue(n), y, x0, x1);
-        return Gate.fixed(Gate.MUL, r.next() < p3 ? 3 : 2, y, x0, x1);
-    }
-
-    private static Gate bad(Rng r, int n, double y, double x0, double x1) {
-        if (r.next() < 0.5) return Gate.fixed(Gate.SUB, subValue(n), y, x0, x1);
-        return Gate.fixed(Gate.DIV, n >= 14 && r.next() < 0.3 ? 3 : 2, y, x0, x1);
-    }
-
-    private static double snap(double v) {
-        return 10 * Math.round(v / 10);
-    }
-
-    private static void row(List<Gate> out, Rng r, int n, double y, int kind) {
-        switch (kind) {
-            case SPLIT2: {
-                double s = snap(180 + 240 * r.next());
-                boolean goodLeft = r.next() < 0.5;
-                if (n <= 1) {
-                    // the first level: a plain choice between a good gate and a bad one
-                    out.add(Gate.fixed(Gate.MUL, 3, y, goodLeft ? 0 : s, goodLeft ? s : 600));
-                    out.add(Gate.fixed(Gate.DIV, 2, y, goodLeft ? s : 0, goodLeft ? 600 : s));
-                    return;
-                }
-                out.add(good(r, n, y, goodLeft ? 0 : s, goodLeft ? s : 600));
-                out.add(bad(r, n, y, goodLeft ? s : 0, goodLeft ? 600 : s));
-                return;
-            }
-            case SPLIT3: {
-                double e1 = snap(160 + 80 * r.next()), e2 = snap(440 - 80 * r.next());
-                double[][] span = {{0, e1}, {e1, e2}, {e2, 600}};
-                int goodAt = (int) (r.next() * 3), badAt = (goodAt + 1 + (int) (r.next() * 2)) % 3;
-                for (int i = 0; i < 3; i++) {
-                    double a = span[i][0], b = span[i][1];
-                    if (i == goodAt) out.add(good(r, n, y, a, b));
-                    else if (i == badAt) out.add(bad(r, n, y, a, b));
-                    else {
-                        double u = r.next();
-                        if (u < 0.35) continue; // left open
-                        if (u < 0.7) out.add(bad(r, n, y, a, b));
-                        else out.add(Gate.fixed(Gate.MUL, 2, y, a, b));
-                    }
-                }
-                return;
-            }
-            case MOVER: {
-                double w = snap(Math.max(110, 190 - 2.2 * n) + 30 * r.next());
-                double amp = (600 - w) / 2 - 10 - 60 * r.next();
-                double period = 2.6 + 1.6 * r.next();
-                int v = n >= 15 && r.next() < 0.3 ? 4 : 3;
-                out.add(new Gate(Gate.MUL, v, y, 300 - w / 2, 300 + w / 2, amp, period, 2 * Math.PI * r.next()));
-                return;
-            }
-            case SWEEPER: {
-                // a wide good gate with a bad one sliding across in front of it
-                out.add(Gate.fixed(Gate.MUL, 2, y, 0, 600));
-                double w = snap(150 + 40 * r.next());
-                double amp = (600 - w) / 2 - 5;
-                double period = 2.4 + 1.4 * r.next();
-                int t = r.next() < 0.5 ? Gate.SUB : Gate.DIV;
-                int v = t == Gate.SUB ? subValue(n) : 2;
-                out.add(new Gate(t, v, y - 45, 300 - w / 2, 300 + w / 2, amp, period, 2 * Math.PI * r.next()));
-                return;
-            }
-            default: { // PACK
-                double w = snap(140 + 60 * r.next());
-                boolean left = r.next() < 0.5;
-                double a = left ? snap(20 + 60 * r.next()) : 600 - snap(20 + 60 * r.next()) - w;
-                if (n >= 12 && r.next() < 0.35) {
-                    double amp = 60 + 60 * r.next();
-                    double c = Math.max(amp, Math.min(600 - w - amp, a));
-                    out.add(new Gate(Gate.ADD, addValue(n), y, c, c + w, amp, 3 + r.next(), 2 * Math.PI * r.next()));
-                    return; // nothing else on a row with a sliding gate
+        // which side has the better gate: never three in a row on one side
+        int side = r.next() < 0.5 ? 0 : 1, run = 1;
+        for (int i = 0; i < pairs; i++) {
+            if (i > 0) {
+                if (run >= 2 || r.next() < 0.6) {
+                    side = 1 - side;
+                    run = 1;
                 } else {
-                    out.add(Gate.fixed(Gate.ADD, addValue(n), y, a, a + w));
+                    run++;
                 }
-                // the rest of the row: a bad gate on the far side
-                if (n >= 4) {
-                    if (left) out.add(bad(r, n, y, snap(a + w + 40 + 60 * r.next()), 600));
-                    else out.add(bad(r, n, y, 0, snap(a - 40 - 60 * r.next())));
+            }
+            goodSide[i] = side;
+            gz[i] = first + i * gap;
+            int[] pair = pair(n, e, r);
+            int better = goodSide[i];
+            if (better == 0) b.gates(gz[i], pair[0], pair[1], pair[2], pair[3]);
+            else b.gates(gz[i], pair[2], pair[3], pair[0], pair[1]);
+            e.apply(pair[0], pair[1]);
+            fAfter[i] = e.fire();
+            nAfter[i] = e.n;
+        }
+
+        // a wave of zombies after each gate pair
+        for (int i = 0; i < pairs; i++) {
+            double z = gz[i] + gap * 0.5;
+            int count = Math.min(24, Math.min(3 + n / 2 + i / 2, 2 + (int) (nAfter[i] * 0.6)));
+            double total = tough * fAfter[i] * (0.9 + 0.006 * n);
+            boolean oneSide = n >= 5 && r.next() < 0.35;
+            double x0 = 30, x1 = Game.W - 30;
+            if (oneSide) {
+                if (r.next() < 0.5) x1 = Game.MID - 10;
+                else x0 = Game.MID + 10;
+            }
+            int brutes = n < 7 ? 0 : (i % 2 == 1 ? 1 : 0) + (n >= 20 && i % 3 == 2 ? 1 : 0);
+            double runnerShare = n < 4 ? 0 : Math.min(0.4, 0.15 + 0.01 * n);
+            wave(b, r, z, count, brutes, runnerShare, total, x0, x1, nAfter[i]);
+        }
+
+        // the end: a boss with a few guards, or a big horde
+        Est fin = e;
+        double endHp = tough * fin.fire() * (3.6 + 0.05 * n);
+        if (bossLevel(n)) {
+            double guards = endHp * 0.25;
+            wave(b, r, length - 280, Math.min(20, Math.min(6 + n / 3, 2 + fin.n / 2)), n >= 7 ? 1 : 0, n < 4 ? 0 : 0.2, guards, 40, Game.W - 40, fin.n);
+            b.zombie(length, Game.MID, Level.BOSS, endHp * 0.3);
+        } else {
+            int rows = Math.max(3, Math.min(6 + n / 6, fin.n / 5));
+            int per = 6;
+            int count = rows * per;
+            int brutes = n < 7 ? 0 : Math.min(count / 4, 1 + n / 5);
+            wave(b, r, length - 30 * rows, count, brutes, n < 4 ? 0 : 0.2, endHp, 30, Game.W - 30, fin.n, per, 30);
+        }
+
+        // obstacles, from level 3: just before a gate, in front of part of its better side
+        if (n >= 3) {
+            int obs = Math.min(pairs - 1, 1 + (n - 3) / 4);
+            boolean[] used = new boolean[pairs];
+            for (int k = 0; k < obs; k++) {
+                int i = 1 + (int) (r.next() * (pairs - 1));
+                for (int tries = 0; used[i] && tries < pairs; tries++) i = 1 + (i % (pairs - 1));
+                if (used[i]) break;
+                used[i] = true;
+                double w = 110 + r.next() * 60;
+                double s0 = goodSide[i] == 0 ? 0 : Game.MID;
+                boolean outer = r.next() < 0.5;
+                double a = (goodSide[i] == 0) == outer ? s0 : s0 + Game.MID - w;
+                double amp = 0, period = 1, phase = 0;
+                if (n >= 14 && r.next() < 0.55) {
+                    amp = 40 + r.next() * 40;
+                    period = 2.5 + r.next() * 1.5;
+                    phase = r.next();
+                    a = Math.max(amp, Math.min(Game.W - w - amp, a));
                 }
+                b.obstacle(gz[i] - 150, a, a + w, 26, amp, period, phase);
+            }
+            // later on, a barrier or two in among the waves too
+            if (n >= 20) {
+                int extra = 1 + (n - 20) / 8;
+                for (int k = 0; k < extra; k++) {
+                    int i = (int) (r.next() * (pairs - 1));
+                    double w = 120 + r.next() * 80;
+                    double a = 20 + r.next() * (Game.W - 40 - w);
+                    b.obstacle(gz[i] + gap * 0.5 - 70, a, a + w, 26, 0, 1, 0);
+                }
+            }
+        }
+        return b.build();
+    }
+
+    private static void wave(Level.Builder b, Rng r, double z, int count, int brutes, double runnerShare,
+                             double total, double x0, double x1, int squad) {
+        wave(b, r, z, count, brutes, runnerShare, total, x0, x1, squad, 5, 44);
+    }
+
+    private static void wave(Level.Builder b, Rng r, double z, int count, int brutes, double runnerShare,
+                             double total, double x0, double x1, int squad, int per, double rowGap) {
+        int runners = (int) Math.round((count - brutes) * runnerShare);
+        int walkers = count - brutes - runners;
+        double units = walkers * HP_MUL[Level.WALKER] + runners * HP_MUL[Level.RUNNER] + brutes * HP_MUL[Level.BRUTE];
+        double unit = total / Math.max(1, units);
+        // brutes at the back, runners mixed in
+        int k = 0;
+        int rows = (count + per - 1) / per;
+        for (int row = 0; row < rows; row++) {
+            int inRow = Math.min(per, count - row * per);
+            for (int j = 0; j < inRow; j++, k++) {
+                int kind;
+                int m = count - brutes;
+                if (k >= m) kind = Level.BRUTE;
+                else if ((long) (k + 1) * runners / m > (long) k * runners / m) kind = Level.RUNNER;
+                else kind = Level.WALKER;
+                double fx = (j + 0.5) / inRow;
+                double x = x0 + (x1 - x0) * fx + (r.next() - 0.5) * 20;
+                double rr = Game.ZR[kind];
+                x = Math.max(rr, Math.min(Game.W - rr, x));
+                double zz = z + row * rowGap + (r.next() - 0.5) * 12;
+                b.zombie(zz, x, kind, unit * HP_MUL[kind]);
             }
         }
     }
 
-    /** A small fixed pseudo-random sequence (64-bit LCG), the same everywhere. */
+    /** A gate pair: {better type, value, worse type, value}. */
+    static int[] pair(int n, Est e, Rng r) {
+        double pBoth = n < 12 ? 0 : 0.12;
+        double pTricky = n < 6 ? 0 : Math.min(0.45, 0.1 + 0.02 * (n - 6));
+        for (int tries = 0; tries < 40; tries++) {
+            double roll = r.next();
+            int[] a, c;
+            if (roll < pBoth) {
+                a = bad(n, e, r);
+                c = bad(n, e, r);
+            } else if (roll < pBoth + pTricky) {
+                a = good(n, e, r);
+                c = good(n, e, r);
+            } else {
+                a = good(n, e, r);
+                c = bad(n, e, r);
+            }
+            double fa = e.after(a[0], a[1]), fc = e.after(c[0], c[1]);
+            if (fc > fa) {
+                int[] s = a;
+                a = c;
+                c = s;
+                double t = fa;
+                fa = fc;
+                fc = t;
+            }
+            if (fa >= 1.2 * fc && fa > 0) {
+                return new int[]{a[0], a[1], c[0], c[1]};
+            }
+        }
+        int[] a = {Gate.ADD, Math.max(2, e.n / 2)};
+        int[] c = {Gate.SUB, Math.max(1, e.n / 3)};
+        return new int[]{a[0], a[1], c[0], c[1]};
+    }
+
+    static int nice(double v) {
+        if (v < 20) return (int) Math.round(v);
+        if (v < 100) return (int) (Math.round(v / 5) * 5);
+        return (int) (Math.round(v / 10) * 10);
+    }
+
+    static int[] good(int n, Est e, Rng r) {
+        double wAdd = 3, wMul = e.n >= 3 ? 2 : 0, wMul3 = n >= 10 && e.n >= 4 && e.n < 200 ? 0.6 : 0;
+        double wFire = n >= 2 && e.rate < 2.5 ? 1.2 : 0;
+        double wGun = n >= 2 && e.gun < Game.MAX_GUN ? 1.0 : 0;
+        double wSpread = n >= 4 && e.spread < Game.MAX_SPREAD ? 0.8 : 0;
+        if (e.n >= 300) wMul = wMul3 = 0;
+        double sum = wAdd + wMul + wMul3 + wFire + wGun + wSpread;
+        double u = r.next() * sum;
+        if ((u -= wAdd) < 0) return new int[]{Gate.ADD, Math.max(2, nice(e.n * (0.35 + 0.55 * r.next())))};
+        if ((u -= wMul) < 0) return new int[]{Gate.MUL, 2};
+        if ((u -= wMul3) < 0) return new int[]{Gate.MUL, 3};
+        if ((u -= wFire) < 0) return new int[]{Gate.FIRE_UP, new int[]{25, 30, 40, 50}[(int) (r.next() * 4)]};
+        if ((u -= wGun) < 0) return new int[]{Gate.GUN, 1};
+        return new int[]{Gate.SPREAD, 1};
+    }
+
+    static int[] bad(int n, Est e, Rng r) {
+        if (n >= 2 && e.rate > 0.6 && r.next() < 0.3) {
+            return new int[]{Gate.FIRE_DOWN, new int[]{20, 30, 40}[(int) (r.next() * 3)]};
+        }
+        int v = Math.max(1, nice(e.n * (0.3 + 0.3 * r.next())));
+        if (v >= e.n) v = Math.max(1, e.n - 1);
+        return new int[]{Gate.SUB, v};
+    }
+
+    /** Small fixed pseudo-random numbers, for building layouts only. */
     static final class Rng {
         private long s;
 
         Rng(long seed) {
             s = seed ^ 0x5DEECE66DL;
-            next();
-            next();
+            for (int i = 0; i < 4; i++) next();
         }
 
         double next() {

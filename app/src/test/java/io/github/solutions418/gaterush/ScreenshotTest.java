@@ -34,7 +34,7 @@ import org.robolectric.shadows.ShadowLooper;
 @Config(sdk = 35, qualifiers = "w411dp-h891dp-port-xxhdpi")
 public class ScreenshotTest {
 
-    private static final float FRAME = (float) (Game.FIRE_STEPS * Game.DT) / 4; // 4 frames a shot
+    private static final float FRAME = (float) (2 * Game.DT); // 30 frames a second
 
     @Before
     public void setUp() {
@@ -56,31 +56,33 @@ public class ScreenshotTest {
         for (float t = 0; t < seconds; t += FRAME) v.advance(FRAME);
     }
 
-    /** Plays the bot's shots through the real screen (touches in screen pixels) for this many shots. */
-    private static int playShots(GameView v, int[] plan, int from, int count) {
+    /**
+     * Plays the bot's moves through the real screen for this many half-second slices,
+     * stepping the game exactly as the bot did and letting the looks follow.
+     */
+    private static int playSlices(GameView v, String plan, int from, int count) {
         int i = from;
-        boolean down = false;
-        for (; i < plan.length && i < from + count; i++) {
-            int x = plan[i];
-            if (x >= 0) {
-                float sx = v.screenXForTest(x);
-                if (!down) v.down(sx, 2400);
-                else v.move(sx);
-                down = true;
-            } else if (down) {
-                v.up();
-                down = false;
-            }
-            // exactly the bot's aim, then one shot's worth of steps
-            Game g = v.gameForTest();
-            if (x >= 0) g.input(x, true);
-            for (int k = 0; k < Game.FIRE_STEPS; k++) {
+        Game g = v.gameForTest();
+        for (; i < plan.length() && i < from + count && !g.over(); i++) {
+            double x = Plans.SPOTS[plan.charAt(i) - '0'];
+            v.targetForTest(x);
+            for (int k = 0; k < Plans.SLICE && !g.over(); k++) {
+                g.input(x);
                 g.step();
-                if (k % 5 == 4) v.advance((float) (5 * Game.DT), false);
+                if (k % 2 == 1) v.advance(FRAME, false);
             }
         }
-        if (down) v.up();
         return i;
+    }
+
+    private static void finish(GameView v, String plan, int from) {
+        playSlices(v, plan, from, plan.length());
+        Game g = v.gameForTest();
+        for (int k = 0; k < 60 * 90 && !g.over(); k++) {
+            g.step();
+            if (k % 2 == 1) v.advance(FRAME, false);
+        }
+        for (int k = 0; k < 200 && v.phase() != GameView.Phase.OVER; k++) v.advance(FRAME);
     }
 
     @Test
@@ -91,20 +93,26 @@ public class ScreenshotTest {
         assertEquals(GameView.Phase.TITLE, v.phase());
         render(a, "1_title");
 
-        // tap: ready, but that tap doesn't fire
-        v.down(500, 2400);
-        v.up();
+        // tap: ready; nothing moves until the player touches again
+        v.down(500, 1200);
         assertEquals(GameView.Phase.READY, v.phase());
-        assertEquals(Levels.get(1).ammo, v.gameForTest().ammo);
-        run(v, 0.3f);
+        run(v, 0.5f);
+        assertEquals(0, v.gameForTest().steps());
         render(a, "2_ready");
 
-        int[] plan = Plans.get(1);
-        int at = playShots(v, plan, 0, 9);
+        // a drag starts it, and moves the squad the same way as the finger
+        v.down(500, 1800);
         assertEquals(GameView.Phase.PLAY, v.phase());
-        render(a, "3_firing");
-        at = playShots(v, plan, at, plan.length);
-        for (int k = 0; k < 600 && v.phase() != GameView.Phase.OVER; k++) v.advance(FRAME);
+        double t0 = v.targetOfDrag();
+        v.move(560);
+        assertTrue(v.targetOfDrag() > t0 + 20);
+        v.move(500);
+        assertEquals(t0, v.targetOfDrag(), 1e-6);
+
+        String plan = Plans.get(1);
+        int at = playSlices(v, plan, 0, 16);
+        render(a, "3_level1");
+        finish(v, plan, at);
         assertEquals(GameView.Phase.OVER, v.phase());
         assertEquals(Game.State.WON, v.gameForTest().state);
         assertEquals(2, a.level());
@@ -113,23 +121,20 @@ public class ScreenshotTest {
         render(a, "4_cleared");
 
         // next level
-        v.down(500, 2400);
-        v.up();
+        v.down(500, 1200);
         assertEquals(GameView.Phase.READY, v.phase());
         assertEquals(2, v.levelForTest());
 
-        // lose level 2 on purpose: fire everything into the bad side
-        v.down(v.screenXForTest(300), 2400);
-        for (int k = 0; k < 600 && v.phase() != GameView.Phase.OVER; k++) v.advance(FRAME);
-        v.up();
+        // lose level 2 on purpose: stand still
+        v.down(500, 1800);
+        for (int k = 0; k < 3000 && v.phase() != GameView.Phase.OVER; k++) v.advance(FRAME);
         assertEquals(GameView.Phase.OVER, v.phase());
         assertEquals(Game.State.LOST, v.gameForTest().state);
-        v.down(500, 2400); // too soon: ignored
+        v.down(500, 1200); // too soon: ignored
         assertEquals(GameView.Phase.OVER, v.phase());
         run(v, 1.0f);
         render(a, "5_lost");
-        v.down(500, 2400);
-        v.up();
+        v.down(500, 1200);
         assertEquals(GameView.Phase.READY, v.phase());
         assertEquals(2, v.levelForTest());
         assertEquals(2, a.best());
@@ -140,40 +145,57 @@ public class ScreenshotTest {
         assertTrue(!v.back());
     }
 
-    /** Takes a picture in the middle of a level, playing the bot's winning shots. */
-    private void midLevel(int n, int shots, float extra, String name) throws Exception {
+    /** Takes a picture in the middle of a level, playing the bot's winning moves. */
+    private void midLevel(int n, int slices, String name) throws Exception {
         prefs().edit().putInt(MainActivity.KEY_LEVEL, n).putInt(MainActivity.KEY_BEST, n).commit();
         MainActivity a = start();
         GameView v = a.gameView();
         assertEquals(n, v.levelForTest());
-        v.down(500, 2400);
-        v.up();
-        int[] plan = Plans.get(n);
-        int at = playShots(v, plan, 0, shots);
+        v.down(500, 1200);
+        v.down(500, 1800);
+        String plan = Plans.get(n);
+        int at = playSlices(v, plan, 0, slices);
         render(a, name);
         // and it still wins from here
-        playShots(v, plan, at, plan.length);
-        for (int k = 0; k < 4000 && v.phase() != GameView.Phase.OVER; k++) v.advance(FRAME);
+        finish(v, plan, at);
         assertEquals(Game.State.WON, v.gameForTest().state);
-        if (extra > 0) {
-            run(v, extra);
-            render(a, name + "_end");
+    }
+
+    @Test
+    public void level8() throws Exception {
+        midLevel(8, 30, "6_level8");
+    }
+
+    @Test
+    public void level17Blades() throws Exception {
+        midLevel(17, 50, "7_level17");
+    }
+
+    @Test
+    public void level27Boss() throws Exception {
+        int n = 27;
+        prefs().edit().putInt(MainActivity.KEY_LEVEL, n).putInt(MainActivity.KEY_BEST, n).commit();
+        MainActivity a = start();
+        GameView v = a.gameView();
+        v.down(500, 1200);
+        v.down(500, 1800);
+        String plan = Plans.get(n);
+        Game g = v.gameForTest();
+        int at = 0;
+        // up to when the boss is well on screen and hurt
+        while (at < plan.length() && !(g.boss() >= 0 && g.walking(g.boss()) && g.zy[g.boss()] < 950)) {
+            at = playSlices(v, plan, at, 1);
         }
-    }
-
-    @Test
-    public void level7() throws Exception {
-        midLevel(7, 30, 0, "6_level7");
-    }
-
-    @Test
-    public void level16Base() throws Exception {
-        midLevel(16, 45, 0, "7_level16_base");
+        assertTrue(g.boss() >= 0);
+        render(a, "8_level27_boss");
+        finish(v, plan, at);
+        assertEquals(Game.State.WON, g.state);
+        assertEquals(-1, g.boss());
     }
 
     @Test
     public void level36() throws Exception {
-        midLevel(36, 55, 1f, "8_level36");
+        midLevel(36, 66, "9_level36");
     }
 
     @Test
@@ -182,19 +204,16 @@ public class ScreenshotTest {
         MainActivity a = start();
         GameView v = a.gameView();
         run(v, 0.2f);
-        render(a, "9_pick"); // lays out the arrows
+        render(a, "10_pick"); // lays out the arrows
         assertEquals(3, v.pickForTest());
         RectF r = v.rightArrowForTest();
         v.down(r.centerX(), r.centerY());
-        v.up();
         v.down(r.centerX(), r.centerY());
-        v.up();
         assertEquals(5, v.pickForTest());
         v.down(r.centerX(), r.centerY()); // can't go past the best
-        v.up();
         assertEquals(5, v.pickForTest());
         assertEquals(GameView.Phase.TITLE, v.phase());
-        render(a, "9_pick");
+        render(a, "10_pick");
         assertEquals(5, v.levelForTest());
     }
 
@@ -204,11 +223,11 @@ public class ScreenshotTest {
     public void wideScreen() throws Exception {
         MainActivity a = start();
         GameView v = a.gameView();
-        render(a, "10_wide_title");
+        render(a, "11_wide_title");
         v.down(500, 500);
-        v.up();
-        playShots(v, Plans.get(1), 0, 12);
-        render(a, "11_wide");
+        v.down(500, 600);
+        playSlices(v, Plans.get(1), 0, 14);
+        render(a, "12_wide");
     }
 
     @Test
@@ -248,7 +267,7 @@ public class ScreenshotTest {
         String s = tv.getText().toString();
         assertTrue(s, s.contains("Version " + BuildConfig.VERSION_NAME));
         assertTrue(s, s.contains("github.com/solutions418/gate-rush"));
-        renderDialog(d, "12_about");
+        renderDialog(d, "13_about");
     }
 
     @Test

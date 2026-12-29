@@ -1,90 +1,38 @@
 package io.github.solutions418.gaterush;
 
-/**
- * A gate across part of the lane. Runners going up through it are changed:
- * <ul>
- * <li>MUL (×N): every runner through it comes out as N runners.</li>
- * <li>ADD (+N): the first runner to touch it lets out N more runners, then the gate is used up.</li>
- * <li>SUB (−N): swallows the next N runners through it, then it is gone.</li>
- * <li>DIV (÷N): only one in every N runners gets through.</li>
- * </ul>
- * Some gates slide side to side: offset = amp × sin(2π t / period + phase).
- */
-public final class Gate {
+/** What a gate does to the squad that walks through it. Gates come in left/right pairs. */
+final class Gate {
 
-    public static final int MUL = 0, ADD = 1, SUB = 2, DIV = 3;
-
-    public final int type, value;
-    /** The line runners cross, and the gate's span across the lane at rest. */
-    public final double y, x0, x1;
-    public final double amp, period, phase;
-
-    /** SUB: runners still to swallow. DIV: runners seen so far. */
-    int counter;
-    /** ADD: already let its runners out. */
-    boolean used;
-    /** Current sideways offset. */
-    double off;
-
-    Gate(int type, int value, double y, double x0, double x1, double amp, double period, double phase) {
-        this.type = type;
-        this.value = value;
-        this.y = y;
-        this.x0 = x0;
-        this.x1 = x1;
-        this.amp = amp;
-        this.period = period;
-        this.phase = phase;
-        this.counter = type == SUB ? value : 0;
+    private Gate() {
     }
 
-    static Gate fixed(int type, int value, double y, double x0, double x1) {
-        return new Gate(type, value, y, x0, x1, 0, 1, 0);
+    static final int ADD = 0, SUB = 1, MUL = 2, FIRE_UP = 3, FIRE_DOWN = 4, GUN = 5, SPREAD = 6;
+
+    static boolean good(int type) {
+        return type == ADD || type == MUL || type == FIRE_UP || type == GUN || type == SPREAD;
     }
 
-    Gate copy() {
-        Gate g = new Gate(type, value, y, x0, x1, amp, period, phase);
-        g.counter = counter;
-        g.used = used;
-        g.off = off;
-        return g;
-    }
-
-    public boolean good() {
-        return type == MUL || type == ADD;
-    }
-
-    public boolean moving() {
-        return amp > 0;
-    }
-
-    /** Still does something. */
-    public boolean active() {
-        if (type == SUB) return counter > 0;
-        if (type == ADD) return !used;
-        return true;
-    }
-
-    /** The offset at time t (seconds). */
-    double offsetAt(double t) {
-        return amp == 0 ? 0 : amp * StrictMath.sin(2 * Math.PI * t / period + phase);
-    }
-
-    public double left() {
-        return x0 + off;
-    }
-
-    public double right() {
-        return x1 + off;
-    }
-
-    /** What to print on the gate. */
-    public String label() {
+    /** Short text on the gate. */
+    static String label(int type, int value) {
         switch (type) {
-            case MUL: return "×" + value;
             case ADD: return "+" + value;
-            case SUB: return "−" + counter;
-            default: return "÷" + value;
+            case SUB: return "−" + value;
+            case MUL: return "×" + value;
+            case FIRE_UP: return "+" + value + "%";
+            case FIRE_DOWN: return "−" + value + "%";
+            case GUN: return "GUN";
+            default: return "SPREAD";
+        }
+    }
+
+    /** Small second line on the gate, or null. */
+    static String caption(int type) {
+        switch (type) {
+            case FIRE_UP:
+            case FIRE_DOWN: return "FIRE RATE";
+            case GUN: return "UPGRADE";
+            case SPREAD: return "SHOT";
+            default: return null;
         }
     }
 }

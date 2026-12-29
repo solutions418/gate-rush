@@ -10,10 +10,10 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 
 /**
- * Sounds made in code (no sound files): a soft pop for each shot, a rising ding
- * through a good gate, a low buzz through a bad one, a squelch when runners meet
- * zombies, a thud on the base, and chords to win or lose. Quick repeats are
- * thinned out so a big crowd doesn't turn into noise.
+ * Sounds made in code (no sound files): a soft tick for the squad's fire, a rising
+ * ding through a good gate, a low buzz through a bad one, a squelch when zombies
+ * fall, a thud when soldiers are lost, and chords to win or lose. Quick repeats are
+ * thinned out so a big fight doesn't turn into noise.
  */
 final class Sound {
 
@@ -59,10 +59,10 @@ final class Sound {
     }
 
     void shot() {
-        play(pop, 0.25f);
+        play(pop, 0.14f);
     }
 
-    /** Through a good gate: 0 = ×2, 1 = ×3, 2 = ×4 or a +N pack. */
+    /** Through a good gate: 0 = +N, 1 = fire rate or gun, 2 = ×N. */
     void gate(int size) {
         long t = SystemClock.uptimeMillis();
         if (t - lastDing < 90) return;

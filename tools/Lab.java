@@ -14,360 +14,348 @@ import java.util.concurrent.Future;
 /**
  * Level tuning helper (not part of the app).
  *
- * <p>For every level it tries a number of layout seeds. On each, a bot plays: every
- * 1/6 s (one shot) it works out how many runners a shot aimed at each spot would
- * bring past the gates, and fires at the spot whose neighbourhood (±20 units) does
- * best, or holds fire if a sliding gate will line up better soon. Then the horde is
- * made as big as the bot can just beat, and cut back to a share of that, so:
+ * <p>The bot plays in slices of half a second. In each slice it drags the squad
+ * toward one of eight spots across the road. It searches ahead (a beam search: it
+ * keeps the best few ways of playing so far and tries every spot from each). Each
+ * move is also tried 0.15 s late and 25 units off either way, and counts only as
+ * well as the worst of those. Ways of playing are rated by the squad's firepower
+ * (counting the gate it is lined up for), the zombies still left to shoot, and any
+ * obstacle it is heading into.
+ *
+ * <p>For each level and layout seed it finds the toughest zombies the bot can
+ * beat in a way that holds up to sloppy play (below), and sets the level to a
+ * share of that (75% at level 1 up to 95% at the last). A layout is only kept
+ * if, at that toughness:
  * <ul>
- * <li>the bot's run still wins, and so do 11 of 12 runs with every shot aimed up to
- *     20 units off and fired up to 50 ms late, at random (a person's aim);</li>
- * <li>holding the cannon in the middle loses (from level 3), and from level 12 so
- *     does holding it at any one spot: you have to move and pick gates.</li>
+ * <li>the bot's run wins;</li>
+ * <li>at least 11 of 12 runs win when every move is up to 25 units off and up to
+ *     0.15 s late, at random (a person's play);</li>
+ * <li>standing still anywhere (every 20 units across the road) loses, so you have
+ *     to pick gates and dodge.</li>
  * </ul>
- * The seed whose horde comes closest to the planned size for that level is kept.
+ * Layouts that only hold up with very weak zombies (decided by something other
+ * than the fight) are passed over for the next seed.
  * Rewrites the LAB section of Levels.java and the test Plans.java.
  *
  * <pre>
  * javac -d /tmp/lab app/src/main/java/io/github/solutions418/gaterush/{Gate,Level,Levels,Game}.java tools/Lab.java
- * java -cp /tmp/lab io.github.solutions418.gaterush.Lab [seeds] [write]
+ * java -cp /tmp/lab io.github.solutions418.gaterush.Lab [seeds] [write] [from to]
  * </pre>
  */
 public class Lab {
 
-    static int SEEDS = 16;
+    /** Steps per move (half a second). */
+    static final int SLICE = 30;
+    /** Spots the bot drags to. */
+    static final double[] SPOTS = {40, 110, 180, 250, 350, 420, 490, 560};
+    static final int BEAM = 5;
     static final int TRIALS = 12, NEED = 11;
-    static final double NOISE = 20;
-    /** Noisy runs also fire each shot up to this many steps (50 ms) late. */
-    static final int LATE = 6;
-    static final int MAX_WAITS = 30;
-    static final int PLAN_HORDE = 2500;
-    static final int END_STEPS = 120 * 150;
+    static final double NOISE = 25;
+    /** Noisy runs also make each move up to this many steps (0.15 s) late. */
+    static final int LATE = 9;
+    static final int END_STEPS = 60 * 90;
+
+    static int SEED_TRIES = 12;
 
     // ------------------------------------------------------------ playing a plan
 
-    /** Plays a plan (one entry per shot slot: x to fire at, or -1 to hold fire). */
-    static Game play(Level lv, int[] plan, double noise, long seed) {
+    /** Plays a plan: one digit per half second, the spot to drag to. */
+    static Game play(Level lv, String plan, double noise, long seed) {
         Game g = new Game(lv);
         long s = seed * 0x9E3779B97F4A7C15L + 1;
-        for (int x : plan) {
-            if (g.over()) break;
-            double aim = x;
+        double prev = g.x;
+        for (int i = 0; i < plan.length() && !g.over(); i++) {
+            double tx = SPOTS[plan.charAt(i) - '0'];
             int late = 0;
-            if (x >= 0 && noise > 0) {
+            if (noise > 0) {
                 s = s * 6364136223846793005L + 1442695040888963407L;
-                aim += ((s >>> 11) * 0x1.0p-53 * 2 - 1) * noise;
+                tx += ((s >>> 11) * 0x1.0p-53 * 2 - 1) * noise;
                 s = s * 6364136223846793005L + 1442695040888963407L;
                 late = (int) ((s >>> 11) * 0x1.0p-53 * (LATE + 1));
             }
-            for (int k = 0; k < Game.FIRE_STEPS; k++) {
-                g.input(x < 0 ? g.aim() : aim, x >= 0 && k >= late);
+            for (int k = 0; k < SLICE && !g.over(); k++) {
+                g.input(k < late ? prev : tx);
                 g.step();
             }
+            prev = tx;
         }
-        g.release();
         for (int k = 0; k < END_STEPS && !g.over(); k++) g.step();
         return g;
     }
 
-    static boolean wins(Level lv, int[] plan) {
-        return play(lv, plan, 0, 0).state == Game.State.WON;
+    /** Stands still at x the whole level. */
+    static Game still(Level lv, double x) {
+        Game g = new Game(lv);
+        g.input(x);
+        for (int k = 0; k < 60 * 200 && !g.over(); k++) g.step();
+        return g;
     }
 
-    static int noisyWins(Level lv, int[] plan) {
+    static int noisyWins(Level lv, String plan) {
         int w = 0;
         for (int t = 1; t <= TRIALS; t++) if (play(lv, plan, NOISE, t).state == Game.State.WON) w++;
         return w;
     }
 
-    static int[] hold(int ammo, int x) {
-        int[] p = new int[ammo];
-        java.util.Arrays.fill(p, x);
-        return p;
+    /** The spot (x) where standing still does best, or -1 if standing still always loses. */
+    static int stillWins(Level lv) {
+        for (int x = 20; x <= 580; x += 20) if (still(lv, x).state == Game.State.WON) return x;
+        return -1;
     }
 
     // ------------------------------------------------------------ the bot
 
-    /** Runners that one shot at x, fired at step s, brings past the gates (gates as they are now). */
-    static int value(Gate[] now, double x, int s) {
-        Gate[] gs = new Gate[now.length];
-        for (int i = 0; i < gs.length; i++) gs[i] = now[i].copy();
-        double step = Game.RUN_SPEED * Game.DT;
-        double[] xs = new double[4096];
-        double[] from = new double[4096];
-        int n = 1;
-        xs[0] = Math.max(Game.AIM_MIN, Math.min(Game.AIM_MAX, x));
-        from[0] = -1;
-        for (Gate g : gs) {
-            if (!g.active()) continue;
-            int sc = s + (int) Math.ceil((g.y - Game.SPAWN_Y) / step) - 1;
-            double off = g.offsetAt(sc * Game.DT);
-            double a = g.x0 + off, b = g.x1 + off;
-            int m = n;
-            for (int i = 0; i < m; i++) {
-                if (from[i] >= g.y || Double.isNaN(xs[i])) continue;
-                double rx = xs[i];
-                if (rx < a || rx > b || !g.active()) continue;
-                switch (g.type) {
-                    case Gate.MUL:
-                        for (int k = 1; k < g.value && n < xs.length; k++) {
-                            double o = ((k + 1) / 2) * 9.0 * (k % 2 == 1 ? 1 : -1);
-                            xs[n] = Math.max(a + 5, Math.min(b - 5, rx + o));
-                            from[n++] = g.y + 0.5;
+    static final class Node {
+        final Game g;
+        final String plan;
+        final double score;
+
+        Node(Game g, String plan, double score) {
+            this.g = g;
+            this.plan = plan;
+            this.score = score;
+        }
+    }
+
+    static double score(Game g) {
+        if (g.state == Game.State.LOST) return Double.NEGATIVE_INFINITY;
+        if (g.state == Game.State.WON) return Double.POSITIVE_INFINITY;
+        double f = g.firepower();
+        double fl = f;
+        int ng = g.nextGate;
+        if (ng < g.level.gates() && g.gateY(ng) < 500) {
+            // lined up for one side; too near the middle counts as the worse one
+            double fs = Double.MAX_VALUE;
+            for (int side = 0; side < 2; side++) {
+                if (Math.abs(g.x - Game.MID) > 60 && (g.x < Game.MID ? 0 : 1) != side) continue;
+                Game h = new Game(g);
+                h.apply(side == 0 ? g.level.lt[ng] : g.level.rt[ng], side == 0 ? g.level.lv[ng] : g.level.rv[ng]);
+                fs = Math.min(fs, h.n <= 0 ? 1e-6 : h.firepower());
+            }
+            fl = fs;
+        }
+        double threat = 0;
+        for (int i = g.lo; i < g.wake; i++) {
+            if (!g.walking(i)) continue;
+            double near = 1 + Math.max(0, 900 - g.zy[i]) / 300;
+            threat += g.hp[i] * near;
+        }
+        threat /= Math.max(f, 1e-6);
+        double crash = 0;
+        double hw = g.halfWidth() + 30;
+        for (int i = 0; i < g.level.obstacles(); i++) {
+            if (g.spent[i]) continue;
+            double oy = g.obstacleY(i);
+            if (oy < -40 || oy > 450) continue;
+            double over = Math.min(g.x + hw, g.obstacleX1(i) + 10) - Math.max(g.x - hw, g.obstacleX0(i) - 10);
+            if (over > 0) crash += Math.min(1, over / (2 * hw)) * (1.5 - oy / 450);
+        }
+        return 3 * Math.log(Math.max(fl, 1e-6)) + Math.log(Math.max(g.n, 1)) - 0.25 * threat - 2.5 * crash;
+    }
+
+    /** Plays the level; the plan of a winning run, or null. */
+    static String bot(Level lv) {
+        List<Node> beam = new ArrayList<>();
+        Game root = new Game(lv);
+        beam.add(new Node(root, "", 0));
+        int maxSlices = (int) ((lv.length + 2000) / Game.SCROLL / (SLICE * Game.DT));
+        for (int sl = 0; sl < maxSlices && !beam.isEmpty(); sl++) {
+            List<Node> next = new ArrayList<>();
+            for (Node nd : beam) {
+                for (int c = 0; c < SPOTS.length; c++) {
+                    Game h = new Game(nd.g);
+                    h.input(SPOTS[c]);
+                    for (int k = 0; k < SLICE && !h.over(); k++) h.step();
+                    if (h.state == Game.State.WON) return nd.plan + c;
+                    double sc = score(h);
+                    if (sc == Double.NEGATIVE_INFINITY) continue;
+                    // the same move made a little late, or a little off, must hold up too
+                    for (int v = 0; v < 3 && sc > Double.NEGATIVE_INFINITY; v++) {
+                        Game q = new Game(nd.g);
+                        double prev = q.target, tx = SPOTS[c] + (v == 1 ? NOISE : v == 2 ? -NOISE : 0);
+                        for (int k = 0; k < SLICE && !q.over(); k++) {
+                            q.input(v == 0 && k < LATE ? prev : tx);
+                            q.step();
                         }
-                        break;
-                    case Gate.ADD:
-                        g.used = true;
-                        for (int k = 0; k < g.value && n < xs.length; k++) {
-                            xs[n] = a + (k + 0.5) * (b - a) / g.value;
-                            from[n++] = g.y + 0.5;
-                        }
-                        break;
-                    case Gate.SUB:
-                        g.counter--;
-                        xs[i] = Double.NaN;
-                        break;
-                    default:
-                        if (g.counter++ % g.value != 0) xs[i] = Double.NaN;
+                        if (q.state != Game.State.WON) sc = Math.min(sc, score(q));
+                    }
+                    if (sc == Double.NEGATIVE_INFINITY) continue;
+                    next.add(new Node(h, nd.plan + c, sc));
                 }
             }
-        }
-        int alive = 0;
-        for (int i = 0; i < n; i++) if (!Double.isNaN(xs[i])) alive++;
-        return alive;
-    }
-
-    static final int[] CANDIDATES;
-
-    static {
-        List<Integer> c = new ArrayList<>();
-        for (int x = 20; x <= 580; x += 10) c.add(x);
-        CANDIDATES = c.stream().mapToInt(Integer::intValue).toArray();
-    }
-
-    /** Best spot to fire at, for gates as they are, at step s: [x, robust value]. */
-    static double[] bestShot(Gate[] gs, int s) {
-        int nc = CANDIDATES.length;
-        double[] v = new double[nc];
-        for (int i = 0; i < nc; i++) v[i] = value(gs, CANDIDATES[i], s);
-        double best = -1;
-        int at = nc / 2;
-        for (int i = 0; i < nc; i++) {
-            double mn = Double.MAX_VALUE, sum = 0;
-            int cnt = 0;
-            for (int j = i - 2; j <= i + 2; j++) {
-                double vv = v[Math.max(0, Math.min(nc - 1, j))];
-                mn = Math.min(mn, vv);
-                sum += vv;
-                cnt++;
+            next.sort((a, b) -> Double.compare(b.score, a.score));
+            // keep the best few, at most two near the same spot
+            List<Node> keep = new ArrayList<>();
+            int[] near = new int[SPOTS.length + 2];
+            for (Node nd : next) {
+                int bucket = (int) (nd.g.x / 75);
+                if (near[bucket] >= 2) continue;
+                near[bucket]++;
+                keep.add(nd);
+                if (keep.size() >= BEAM) break;
             }
-            double r = 0.6 * mn + 0.4 * sum / cnt;
-            if (r > best + 1e-9) {
-                best = r;
-                at = i;
-            }
+            beam = keep;
         }
-        return new double[]{CANDIDATES[at], best};
+        return null;
     }
 
-    static int[] bot(Level lv) {
-        Game g = new Game(lv);
-        boolean moving = lv.hasMovingGates();
-        List<Integer> plan = new ArrayList<>();
-        int waits = 0;
-        while (g.ammo > 0 && !g.over() && plan.size() < 600) {
-            double[] now = bestShot(g.gates, g.steps);
-            int x = (int) now[0];
-            if (moving && waits < MAX_WAITS) {
-                double fut = 0;
-                for (int k = 1; k <= 6; k++) fut = Math.max(fut, bestShot(g.gates, g.steps + k * Game.FIRE_STEPS)[1]);
-                if (fut > now[1] * 1.2 + 0.5) x = -1;
-            }
-            if (x < 0) waits++;
-            else waits = 0;
-            plan.add(x);
-            g.input(x < 0 ? g.aim() : x, x >= 0);
-            for (int k = 0; k < Game.FIRE_STEPS; k++) g.step();
-        }
-        return plan.stream().mapToInt(Integer::intValue).toArray();
-    }
+    // ------------------------------------------------------------ tuning
 
-    // ------------------------------------------------------------ sizing a level
+    static double share(int n) {
+        return 0.75 + 0.2 * (n - 1) / 35.0;
+    }
 
     static final class Result {
         int n;
         long seed;
-        int capacity, horde, noisy;
-        boolean centerLoses, fixedLoses;
-        int bestFixedX;
-        int[] plan;
-        String note = "";
-        boolean ok;
-
-        double target() {
-            return 40 + 11 * (n - 1);
-        }
+        double tough, max;
+        String plan;
+        int noisy;
     }
 
-    static double share(int n) {
-        return 0.62 + 0.23 * (n - 1) / 35.0;
+    /** The bot wins, and so do 11 of 12 sloppy runs of its plan. */
+    static String ok(Level lv) {
+        String plan = bot(lv);
+        if (plan == null || noisyWins(lv, plan) < NEED) return null;
+        return plan;
     }
 
-    /** Biggest horde the plan beats. */
-    static int capacity(int n, long seed, int[] plan) {
-        int lo = 4, hi = 8;
-        while (hi < 6000 && wins(Levels.build(n, seed, hi), plan)) {
+    /** The toughest zombies at which the bot's play holds up to sloppy play. */
+    static double maxTough(int n, long seed) {
+        double lo = 0, hi = 0.2;
+        while (hi < 20 && ok(Levels.build(n, seed, hi)) != null) {
             lo = hi;
             hi *= 2;
         }
-        if (!wins(Levels.build(n, seed, lo), plan)) return 0;
-        while (hi - lo > 1) {
-            int m = (lo + hi) / 2;
-            if (wins(Levels.build(n, seed, m), plan)) lo = m;
-            else hi = m;
+        if (lo == 0) {
+            lo = hi / 8;
+            if (ok(Levels.build(n, seed, lo)) == null) return 0;
+        }
+        for (int i = 0; i < 6; i++) {
+            double mid = Math.sqrt(lo * hi);
+            if (ok(Levels.build(n, seed, mid)) != null) lo = mid;
+            else hi = mid;
         }
         return lo;
     }
 
-    static Result tune(int n, long seed) {
-        Result r = new Result();
-        r.n = n;
-        r.seed = seed;
-        // plan against a horde too big to beat, so the bot uses every runner
-        int[] plan = bot(Levels.build(n, seed, PLAN_HORDE));
-        int cap = capacity(n, seed, plan);
-        r.capacity = cap;
-        int h = (int) Math.floor(cap * share(n));
-        Level lv = Levels.build(n, seed, h);
-        r.plan = plan;
-        r.horde = h;
-        r.centerLoses = !wins(lv, hold(lv.ammo, 300));
-        int bestFixed = -1, bestHp = Integer.MAX_VALUE;
-        r.fixedLoses = true;
-        for (int x = 20; x <= 580; x += 20) {
-            Game g = play(lv, hold(lv.ammo, x), 0, 0);
-            if (g.state == Game.State.WON) r.fixedLoses = false;
-            int left = g.state == Game.State.WON ? -1 : g.zombieHpLeft() + g.baseHp;
-            if (left < bestHp) {
-                bestHp = left;
-                bestFixed = x;
-            }
-        }
-        r.bestFixedX = bestFixed;
-        return r;
-    }
+    /** Layouts that only hold up with zombies weaker than this are decided by something else: skip them. */
+    static final double MIN_MAX = 0.16;
 
-    /** Checks the noisy runs, cutting the horde back a little until 11 of 12 win. */
-    static void settle(Result r) {
-        for (int tries = 0; tries < 12; tries++) {
-            Level lv = Levels.build(r.n, r.seed, r.horde);
-            if (!wins(lv, r.plan)) {
-                r.horde = (int) (r.horde * 0.96);
+    static Result tune(int n) {
+        Result fallback = null;
+        for (long seed = 1; seed <= SEED_TRIES; seed++) {
+            double max = maxTough(n, seed);
+            if (max <= 0) {
+                System.out.printf(Locale.US, "  L%d seed %d: never holds up%n", n, seed);
                 continue;
             }
-            r.noisy = noisyWins(lv, r.plan);
-            if (r.noisy >= NEED) break;
-            r.horde = (int) (r.horde * 0.96);
+            if (max < MIN_MAX && fallback != null && fallback.max >= max) continue;
+            double tough = max * share(n);
+            String plan = null;
+            Level lv = null;
+            for (int k = 0; k < 10 && plan == null; k++) {
+                tough = Math.round(tough * 10000) / 10000.0;
+                lv = Levels.build(n, seed, tough);
+                plan = ok(lv);
+                if (plan == null) tough *= 0.97;
+            }
+            if (plan == null) {
+                System.out.printf(Locale.US, "  L%d seed %d: no robust toughness%n", n, seed);
+                continue;
+            }
+            int sw = stillWins(lv);
+            if (sw >= 0) {
+                System.out.printf(Locale.US, "  L%d seed %d: standing at %d wins%n", n, seed, sw);
+                continue;
+            }
+            Result r = new Result();
+            r.n = n;
+            r.seed = seed;
+            r.tough = tough;
+            r.max = max;
+            r.plan = plan;
+            r.noisy = noisyWins(lv, plan);
+            if (max >= MIN_MAX) return r;
+            System.out.printf(Locale.US, "  L%d seed %d: weak zombies only (%.3f)%n", n, seed, max);
+            fallback = r;
         }
-        Level lv = Levels.build(r.n, r.seed, r.horde);
-        r.centerLoses = !wins(lv, hold(lv.ammo, 300));
-        r.fixedLoses = true;
-        for (int x = 20; x <= 580; x += 20) if (wins(lv, hold(lv.ammo, x))) r.fixedLoses = false;
-        r.ok = wins(lv, r.plan) && r.noisy >= NEED && (r.n < 3 || r.centerLoses) && (r.n < 12 || r.fixedLoses);
-    }
-
-    static Result level(int n) {
-        List<Result> rs = new ArrayList<>();
-        for (long s = 1; s <= SEEDS; s++) {
-            Result r = tune(n, s);
-            if (r.capacity <= 0) continue;
-            if (n >= 3 && !r.centerLoses) continue;
-            if (n >= 12 && !r.fixedLoses) continue;
-            rs.add(r);
-        }
-        rs.sort((a, b) -> Double.compare(Math.abs(Math.log(a.horde / a.target())), Math.abs(Math.log(b.horde / b.target()))));
-        Result fallback = null;
-        for (Result r : rs) {
-            settle(r);
-            if (r.ok) return r;
-            if (fallback == null) fallback = r;
-        }
-        if (fallback == null) {
-            fallback = tune(n, 1);
-            settle(fallback);
-        }
-        fallback.note = " NOT OK";
         return fallback;
     }
 
-    // ------------------------------------------------------------ output
-
-    static String encode(int[] plan) {
-        StringBuilder b = new StringBuilder();
-        for (int i = 0; i < plan.length; ) {
-            int j = i;
-            while (j < plan.length && plan[j] == plan[i]) j++;
-            if (b.length() > 0) b.append(' ');
-            b.append(plan[i]);
-            if (j - i > 1) b.append('*').append(j - i);
-            i = j;
-        }
-        return b.toString();
-    }
-
     public static void main(String[] args) throws Exception {
-        if (args.length > 0) SEEDS = Integer.parseInt(args[0]);
+        if (args.length > 0) SEED_TRIES = Integer.parseInt(args[0]);
         boolean write = args.length > 1 && args[1].equals("write");
-        int count = Levels.count();
-        ExecutorService ex = Executors.newFixedThreadPool(Math.max(1, Runtime.getRuntime().availableProcessors()));
-        List<Future<Result>> fs = new ArrayList<>();
-        for (int n = 1; n <= count; n++) {
-            final int k = n;
-            fs.add(ex.submit(() -> level(k)));
+        int from = 1, to = Levels.count();
+        if (args.length > 2) {
+            from = Integer.parseInt(args[2]);
+            to = Integer.parseInt(args[3]);
         }
-        Result[] out = new Result[count];
-        for (int n = 1; n <= count; n++) {
-            Result r = fs.get(n - 1).get();
-            out[n - 1] = r;
-            Level lv = Levels.build(n, r.seed, r.horde);
+        ExecutorService ex = Executors.newFixedThreadPool(Runtime.getRuntime().availableProcessors());
+        List<Future<Result>> fs = new ArrayList<>();
+        for (int n = from; n <= to; n++) {
+            final int nn = n;
+            fs.add(ex.submit(() -> tune(nn)));
+        }
+        Result[] res = new Result[Levels.count() + 1];
+        boolean ok = true;
+        for (int i = 0; i < fs.size(); i++) {
+            Result r = fs.get(i).get();
+            int n = from + i;
+            if (r == null) {
+                System.out.printf("L%d: NO LAYOUT%n", n);
+                ok = false;
+                continue;
+            }
+            res[n] = r;
+            Level lv = Levels.build(n, r.seed, r.tough);
             Game g = play(lv, r.plan, 0, 0);
-            int shots = 0, waits = 0;
-            for (int x : r.plan) if (x < 0) waits++; else shots++;
-            System.out.printf(Locale.US,
-                    "L%2d seed %2d  horde %4d (cap %4d, target %3.0f) zombies %3d brutes %3d base %3d  ammo %2d shots %2d waits %2d  noisy %2d/%d  center %s fixed %s  won in %.1f s%s%n",
-                    n, r.seed, r.horde, r.capacity, r.target(), lv.zombies, lv.brutes, lv.baseHp, lv.ammo, shots, waits,
-                    r.noisy, TRIALS, r.centerLoses ? "loses" : "WINS", r.fixedLoses ? "loses" : "wins", g.playSteps * Game.DT, r.note);
+            System.out.printf(Locale.US, "L%2d seed %2d tough %.4f (max %.4f) noisy %d/12 squad %d gun %d spread %d rate %.2f lost %d slices %d zombies %d obs %d%n",
+                    n, r.seed, r.tough, r.max, r.noisy, g.n, g.gun, g.spread, g.rate, g.lost, r.plan.length(),
+                    lv.zombies(), lv.obstacles());
         }
         ex.shutdown();
-        if (write) writeFiles(out);
+        if (write && ok && from == 1 && to == Levels.count()) write(res);
+        else if (write) System.out.println("not written");
     }
 
-    static void writeFiles(Result[] out) throws IOException {
-        Path lv = Path.of("app/src/main/java/io/github/solutions418/gaterush/Levels.java");
-        String src = Files.readString(lv);
-        StringBuilder b = new StringBuilder();
-        b.append("// LAB-BEGIN (written by tools/Lab.java)\n");
-        b.append("    static final long[] SEEDS = {");
-        for (int i = 0; i < out.length; i++) b.append(i % 18 == 0 ? "\n            " : " ").append(out[i].seed).append(',');
-        b.append("\n    };\n    /** Hits the horde takes (brutes count 3). */\n    static final int[] HORDE = {");
-        for (int i = 0; i < out.length; i++) b.append(i % 12 == 0 ? "\n            " : " ").append(out[i].horde).append(',');
-        b.append("\n    };\n    // LAB-END");
-        int a = src.indexOf("// LAB-BEGIN"), e = src.indexOf("// LAB-END") + "// LAB-END".length();
-        Files.writeString(lv, src.substring(0, a) + b + src.substring(e), StandardCharsets.UTF_8);
+    static void write(Result[] res) throws IOException {
+        int c = Levels.count();
+        StringBuilder sb = new StringBuilder();
+        sb.append("    // LAB-BEGIN (written by tools/Lab.java)\n");
+        sb.append("    static final long[] SEEDS = {\n            ");
+        for (int n = 1; n <= c; n++) {
+            sb.append(res[n].seed).append(", ");
+            if (n % 18 == 0 && n < c) sb.append("\n            ");
+        }
+        sb.setLength(sb.length() - 1);
+        sb.append("\n    };\n");
+        sb.append("    /** How tough the zombies are: seconds of the squad's fire a wave takes, roughly. */\n");
+        sb.append("    static final double[] TOUGH = {\n            ");
+        for (int n = 1; n <= c; n++) {
+            sb.append(String.format(Locale.US, "%.4f", res[n].tough)).append(", ");
+            if (n % 9 == 0 && n < c) sb.append("\n            ");
+        }
+        sb.setLength(sb.length() - 1);
+        sb.append("\n    };\n    // LAB-END");
+        Path lp = Path.of("app/src/main/java/io/github/solutions418/gaterush/Levels.java");
+        String s = Files.readString(lp, StandardCharsets.UTF_8);
+        int a = s.indexOf("    // LAB-BEGIN"), b = s.indexOf("// LAB-END") + "// LAB-END".length();
+        s = s.substring(0, a) + sb + s.substring(b);
+        Files.writeString(lp, s, StandardCharsets.UTF_8);
 
         StringBuilder p = new StringBuilder();
         p.append("package io.github.solutions418.gaterush;\n\n");
-        p.append("/** The Lab bot's winning shots for every level (x to fire at, -1 = hold fire; \"x*k\" = k times). Written by tools/Lab.java. */\n");
-        p.append("final class Plans {\n\n    private Plans() {\n    }\n\n    static final String[] PLANS = {\n");
-        for (Result r : out) p.append("            \"").append(encode(r.plan)).append("\",\n");
-        p.append("    };\n\n    static int[] get(int n) {\n");
-        p.append("        String[] t = PLANS[n - 1].split(\" \");\n");
-        p.append("        java.util.List<Integer> l = new java.util.ArrayList<>();\n");
-        p.append("        for (String s : t) {\n            int k = s.indexOf('*');\n");
-        p.append("            int x = Integer.parseInt(k < 0 ? s : s.substring(0, k));\n");
-        p.append("            int c = k < 0 ? 1 : Integer.parseInt(s.substring(k + 1));\n");
-        p.append("            for (int i = 0; i < c; i++) l.add(x);\n        }\n");
-        p.append("        return l.stream().mapToInt(Integer::intValue).toArray();\n    }\n}\n");
-        Files.writeString(Path.of("app/src/test/java/io/github/solutions418/gaterush/Plans.java"), p.toString(), StandardCharsets.UTF_8);
+        p.append("/** The test bot's winning runs (written by tools/Lab.java): one digit per half second, the spot it drags to. */\n");
+        p.append("final class Plans {\n\n    private Plans() {\n    }\n\n");
+        p.append("    /** Spots across the road, by digit. */\n");
+        p.append("    static final double[] SPOTS = {40, 110, 180, 250, 350, 420, 490, 560};\n");
+        p.append("    static final int SLICE = ").append(SLICE).append(";\n\n");
+        p.append("    static final String[] PLANS = {\n");
+        for (int n = 1; n <= c; n++) p.append("            \"").append(res[n].plan).append("\",\n");
+        p.append("    };\n\n    static String get(int n) {\n        return PLANS[n - 1];\n    }\n}\n");
+        Files.writeString(Path.of("app/src/test/java/io/github/solutions418/gaterush/Plans.java"), p.toString(),
+                StandardCharsets.UTF_8);
+        System.out.println("written");
     }
 }
